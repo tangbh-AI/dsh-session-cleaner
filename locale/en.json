@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Session cleaner",
+    "description": "Permanently delete a session and its local files. In the sidebar session menu, choose “Delete session” and confirm. This removes the session log directory, projection cache, and sidebar/archive/pin records; it does not delete project files, forks, sub-sessions, worktrees, or shared attachments. Loaded or running sessions must be deleted after restarting DSH."
+  }
+}

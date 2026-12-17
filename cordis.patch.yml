@@ -1,0 +1,6 @@
+# Bundle layer for @local/dsh-session-cleaner. Installed bundles append this
+# package to the profile's dsh.profile.bundles, and the loader reads this patch
+# from the package without editing the user's cordis.patch.yml.
+- insert:
+    - id: dsh-session-cleaner
+      name: '@local/dsh-session-cleaner'
