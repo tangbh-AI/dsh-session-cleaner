@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { Readable } from 'node:stream'
 import { createSessionCleaner, SessionCleanupError } from '../cleanup.js'
+import { findAgentLifecycleDisposers, lifecycleEffectLabel } from '../agent-teardown.js'
 import { apply, DELETE_ROUTE } from '../index.js'
 
 const SESSION_ID = 'session-cleaner-test'
@@ -33,12 +34,24 @@ async function fixture(options = {}) {
 
   const state = {
     live: options.live === true,
+    agentLive: options.live === true && options.agentLive !== false,
     cached: new Set([id]),
     members: new Set([id]),
     archived: new Set([id]),
     pinned: new Set([id]),
+    resumeMarkers: new Set([id]),
+    resumeItems: new Set([id]),
+    resumeDecisions: [],
     events: [],
     failDetachOnce: options.failDetachOnce === true,
+    failResumeOnce: options.failResumeOnce === true,
+    lifecycleCalls: 0,
+    lifecycleSawLog: null,
+    lifecycleFinished: false,
+    teardownError: options.teardownError,
+    leaveLoaded: options.leaveLoaded === true,
+    teardownDelayMs: options.teardownDelayMs ?? 0,
+    statCalls: 0,
   }
   const snapshot = {
     header: { id },
@@ -50,8 +63,14 @@ async function fixture(options = {}) {
       return state.live && value === id ? { id: value } : undefined
     },
   }
+  const agents = {
+    get(value) {
+      return state.agentLive && value === id ? { id: value } : undefined
+    },
+  }
   const persistence = {
     async stat(value) {
+      state.statCalls += 1
       if (value !== id) return undefined
       try {
         await access(log)
@@ -79,6 +98,36 @@ async function fixture(options = {}) {
     async unarchiveSession(value) { state.archived.delete(value) },
     async unpinSession(value) { state.pinned.delete(value) },
   }
+  const teardown = async () => {
+    state.lifecycleCalls += 1
+    try {
+      await access(log)
+      state.lifecycleSawLog = true
+    } catch {
+      state.lifecycleSawLog = false
+    }
+    if (state.teardownDelayMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, state.teardownDelayMs))
+    }
+    if (state.teardownError !== undefined) throw state.teardownError
+    if (!state.leaveLoaded) {
+      state.live = false
+      state.agentLive = false
+    }
+    state.lifecycleFinished = true
+  }
+  Object.defineProperty(teardown, Symbol.for('cordis.effect'), {
+    value: { label: lifecycleEffectLabel(id), children: [] },
+  })
+  const cordisRegistry = {
+    values() {
+      return [{
+        fibers: new Set([{
+          _disposables: new Set(options.lifecycle === false ? [] : [teardown]),
+        }]),
+      }]
+    },
+  }
   const cache = {
     table(name) {
       assert.equal(name, 'sessions')
@@ -89,19 +138,48 @@ async function fixture(options = {}) {
       }
     },
   }
+  const resumeTable = {
+    async delete(value) {
+      if (state.failResumeOnce) {
+        state.failResumeOnce = false
+        throw new Error('simulated recovery-store write failure')
+      }
+      return state.resumeMarkers.delete(value)
+    },
+  }
   const getStorageDomain = () => ({
     get(name) {
-      return name === 'session_projcache' ? cache : undefined
+      if (name === 'session_projcache') return cache
+      if (name === 'session_auto_resume' && options.autoResume !== false) {
+        return {
+          table(tableName) {
+            assert.equal(tableName, 'running')
+            return resumeTable
+          },
+        }
+      }
+      return undefined
     },
   })
+  const getAutoResume = options.autoResume === false
+    ? undefined
+    : () => ({
+        decide(decision) {
+          state.resumeDecisions.push(decision)
+          for (const value of decision.dismiss) state.resumeItems.delete(value)
+        },
+      })
   const emit = (event, value) => {
     state.events.push({ event, id: value })
   }
   const cleaner = createSessionCleaner({
     sessions,
+    agents,
     persistence,
     registry,
+    agentRegistry: cordisRegistry,
     getStorageDomain,
+    getAutoResume,
     emit,
   })
 
@@ -115,9 +193,12 @@ async function fixture(options = {}) {
     snapshot,
     cleaner,
     sessions,
+    agents,
     persistence,
     registry,
+    cordisRegistry,
     getStorageDomain,
+    getAutoResume,
     emit,
     async cleanup() {
       await rm(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 })
@@ -142,24 +223,118 @@ test('deletes the session directory, cache, workspace account, archive, and pin 
     assert.equal(f.state.members.has(f.id), false)
     assert.equal(f.state.archived.has(f.id), false)
     assert.equal(f.state.pinned.has(f.id), false)
+    assert.equal(f.state.resumeMarkers.has(f.id), false)
+    assert.equal(f.state.resumeItems.has(f.id), false)
+    assert.deepEqual(f.state.resumeDecisions, [
+      { resume: [], dismiss: [f.id], acknowledge: [] },
+    ])
     assert.deepEqual(f.state.events, [{ event: 'api-session/removed', id: f.id }])
   } finally {
     await f.cleanup()
   }
 })
 
-test('refuses a loaded session before touching files or records', async () => {
-  const f = await fixture({ live: true })
+test('waits for a loaded session lifecycle teardown before deleting its files and records', async () => {
+  const f = await fixture({ live: true, teardownDelayMs: 25 })
+  try {
+    const result = await f.cleaner.deleteSession(f.id)
+    assert.deepEqual(result, {
+      ok: true,
+      sessionId: f.id,
+      filesRemoved: true,
+      alreadyAbsent: false,
+    })
+    assert.equal(f.state.lifecycleCalls, 1)
+    assert.equal(f.state.lifecycleSawLog, true, 'teardown must run before the log is removed')
+    assert.equal(f.state.lifecycleFinished, true, 'deletion must wait for the asynchronous teardown to settle')
+    assert.equal(f.state.live, false)
+    assert.equal(f.state.agentLive, false)
+    assert.equal(f.state.statCalls, 2, 'the stored location must be refreshed after teardown')
+    assert.equal(await exists(f.dir), false)
+    assert.equal(f.state.cached.has(f.id), false)
+    assert.equal(f.state.members.has(f.id), false)
+    assert.deepEqual(f.state.events, [{ event: 'api-session/removed', id: f.id }])
+  } finally {
+    await f.cleanup()
+  }
+})
+
+test('does not stop a live session when the persisted log path fails preflight', async () => {
+  const f = await fixture({ live: true, logName: 'not-a-session-log.txt' })
   try {
     await assert.rejects(f.cleaner.deleteSession(f.id), (error) => {
       assert.ok(error instanceof SessionCleanupError)
-      assert.equal(error.code, 'live-session')
-      assert.equal(error.status, 409)
+      assert.equal(error.code, 'invalid-path')
       return true
     })
+    assert.equal(f.state.lifecycleCalls, 0, 'preflight must fail before stopping the running Agent')
+    assert.equal(f.state.live, true)
+    assert.equal(f.state.agentLive, true)
     assert.equal(await exists(f.log), true)
     assert.equal(f.state.cached.has(f.id), true)
     assert.equal(f.state.members.has(f.id), true)
+    assert.equal(f.state.events.length, 0)
+  } finally {
+    await f.cleanup()
+  }
+})
+
+test('reports teardown-unavailable and changes nothing when no lifecycle effect is exposed', async () => {
+  const f = await fixture({ live: true, lifecycle: false })
+  try {
+    await assert.rejects(f.cleaner.deleteSession(f.id), (error) => {
+      assert.ok(error instanceof SessionCleanupError)
+      assert.equal(error.code, 'teardown-unavailable')
+      assert.equal(error.status, 409)
+      return true
+    })
+    assert.equal(f.state.lifecycleCalls, 0)
+    assert.equal(f.state.live, true)
+    assert.equal(f.state.agentLive, true)
+    assert.equal(await exists(f.log), true)
+    assert.equal(f.state.cached.has(f.id), true)
+    assert.equal(f.state.members.has(f.id), true)
+    assert.equal(f.state.resumeMarkers.has(f.id), true)
+    assert.equal(f.state.events.length, 0)
+  } finally {
+    await f.cleanup()
+  }
+})
+
+test('reports teardown-failed and changes nothing when the Agent remains loaded', async () => {
+  const f = await fixture({ live: true, leaveLoaded: true })
+  try {
+    await assert.rejects(f.cleaner.deleteSession(f.id), (error) => {
+      assert.ok(error instanceof SessionCleanupError)
+      assert.equal(error.code, 'teardown-failed')
+      assert.equal(error.status, 500)
+      return true
+    })
+    assert.equal(f.state.lifecycleCalls, 1)
+    assert.equal(f.state.live, true)
+    assert.equal(f.state.agentLive, true)
+    assert.equal(await exists(f.log), true)
+    assert.equal(f.state.cached.has(f.id), true)
+    assert.equal(f.state.members.has(f.id), true)
+    assert.equal(f.state.resumeMarkers.has(f.id), true)
+    assert.equal(f.state.events.length, 0, 'clients must not be told about a deletion that did not happen')
+  } finally {
+    await f.cleanup()
+  }
+})
+
+test('turns a thrown lifecycle failure into teardown-failed without deleting files', async () => {
+  const f = await fixture({ live: true, teardownError: new Error('simulated teardown failure') })
+  try {
+    await assert.rejects(f.cleaner.deleteSession(f.id), (error) => {
+      assert.ok(error instanceof SessionCleanupError)
+      assert.equal(error.code, 'teardown-failed')
+      assert.match(error.message, /simulated teardown failure/)
+      return true
+    })
+    assert.equal(f.state.lifecycleCalls, 1)
+    assert.equal(await exists(f.log), true)
+    assert.equal(f.state.cached.has(f.id), true)
     assert.equal(f.state.events.length, 0)
   } finally {
     await f.cleanup()
@@ -280,6 +455,67 @@ test('retries after deleting the log but failing to detach the workspace record'
   }
 })
 
+test('reports and then retries a failed interrupted-run recovery cleanup', async () => {
+  const f = await fixture({ failResumeOnce: true })
+  try {
+    await assert.rejects(f.cleaner.deleteSession(f.id), (error) => {
+      assert.ok(error instanceof SessionCleanupError)
+      assert.equal(error.code, 'cleanup-incomplete')
+      assert.equal(error.partial.filesRemoved, true)
+      assert.equal(error.partial.warnings.length, 1)
+      assert.equal(error.partial.warnings[0].step, 'resume')
+      return true
+    })
+    assert.equal(await exists(f.dir), false)
+    assert.equal(f.state.resumeMarkers.has(f.id), true, 'the durable marker still needs cleanup')
+    assert.equal(f.state.resumeItems.has(f.id), true, 'the recovery card still needs dismissal')
+    assert.equal(f.state.events.length, 0)
+
+    const second = await f.cleaner.deleteSession(f.id)
+    assert.deepEqual(second, {
+      ok: true,
+      sessionId: f.id,
+      filesRemoved: false,
+      alreadyAbsent: true,
+    })
+    assert.equal(f.state.resumeMarkers.has(f.id), false)
+    assert.equal(f.state.resumeItems.has(f.id), false)
+    assert.deepEqual(f.state.resumeDecisions, [
+      { resume: [], dismiss: [f.id], acknowledge: [] },
+    ])
+    assert.deepEqual(f.state.events, [{ event: 'api-session/removed', id: f.id }])
+  } finally {
+    await f.cleanup()
+  }
+})
+
+test('teardown locator finds only the exact lifecycle effect on live fibers', () => {
+  const id = 'session-effect-match'
+  const wrong = Object.assign(() => {}, {
+    [Symbol.for('cordis.effect')]: { label: lifecycleEffectLabel(`${id}-other`), children: [] },
+  })
+  const right = Object.assign(() => {}, {
+    [Symbol.for('cordis.effect')]: { label: lifecycleEffectLabel(id), children: [] },
+  })
+  const scopeOnly = Object.assign(() => {}, {
+    [Symbol.for('cordis.effect')]: { label: `agentLoop.scope(${id})`, children: [] },
+  })
+  const registry = {
+    values() {
+      return [
+        { fibers: new Set([{ _disposables: new Set([wrong, right]) }]) },
+        { fibers: [{ _disposables: [scopeOnly] }] },
+        { fibers: new Set([{}]) },
+        {},
+      ]
+    },
+  }
+  assert.deepEqual(findAgentLifecycleDisposers(registry, id), [right])
+  assert.deepEqual(findAgentLifecycleDisposers(undefined, id), [])
+  assert.deepEqual(findAgentLifecycleDisposers({}, id), [])
+  assert.deepEqual(findAgentLifecycleDisposers(registry, `${id}-missing`), [])
+})
+
 test('is idempotent for an absent session id', async () => {
   const f = await fixture()
   try {
@@ -362,10 +598,14 @@ function installHostAdapter(f) {
   let route
   const ctx = {
     sessions: f.sessions,
+    agents: f.agents,
     sessionPersistence: f.persistence,
     workspaceRegistry: f.registry,
+    registry: f.cordisRegistry,
     get(name) {
-      return name === 'storageDomain' ? f.getStorageDomain() : undefined
+      if (name === 'storageDomain') return f.getStorageDomain()
+      if (name === 'sessionAutoResume') return f.getAutoResume()
+      return undefined
     },
     emit: f.emit,
     logger: { warn() {} },
@@ -408,7 +648,39 @@ test('host adapter registers an authenticated POST route and deletes the session
   }
 })
 
-test('host adapter rejects wrong methods, media types, malformed bodies, and live sessions', async () => {
+test('host adapter deletes a live session through the Agent lifecycle', async () => {
+  const f = await fixture({ live: true, teardownDelayMs: 15 })
+  try {
+    const route = installHostAdapter(f)
+    const res = makeResponse()
+    await route.handler(makeRequest({ body: JSON.stringify({ sessionId: f.id }) }), res)
+    assert.equal(res.status, 200)
+    assert.equal(JSON.parse(res.body).ok, true)
+    assert.equal(f.state.lifecycleCalls, 1)
+    assert.equal(f.state.lifecycleFinished, true)
+    assert.equal(await exists(f.dir), false)
+    assert.equal(f.state.live, false)
+  } finally {
+    await f.cleanup()
+  }
+})
+
+test('host adapter maps teardown-unavailable to a non-destructive 409 response', async () => {
+  const f = await fixture({ live: true, lifecycle: false })
+  try {
+    const route = installHostAdapter(f)
+    const res = makeResponse()
+    await route.handler(makeRequest({ body: JSON.stringify({ sessionId: f.id }) }), res)
+    assert.equal(res.status, 409)
+    assert.equal(JSON.parse(res.body).error.code, 'teardown-unavailable')
+    assert.equal(await exists(f.log), true)
+    assert.equal(f.state.members.has(f.id), true)
+  } finally {
+    await f.cleanup()
+  }
+})
+
+test('host adapter rejects wrong methods, media types, and malformed bodies', async () => {
   const f = await fixture()
   try {
     const route = installHostAdapter(f)
@@ -429,22 +701,6 @@ test('host adapter rejects wrong methods, media types, malformed bodies, and liv
     assert.equal(res.status, 400)
     assert.equal(JSON.parse(res.body).error.code, 'bad-request')
 
-    res = makeResponse()
-    await route.handler(makeRequest({ body: JSON.stringify({ sessionId: f.id }) }), res)
-    assert.equal(res.status, 200)
-    assert.equal(await exists(f.dir), false)
-
-    const live = await fixture({ live: true })
-    try {
-      const liveRoute = installHostAdapter(live)
-      const liveRes = makeResponse()
-      await liveRoute.handler(makeRequest({ body: JSON.stringify({ sessionId: live.id }) }), liveRes)
-      assert.equal(liveRes.status, 409)
-      assert.equal(JSON.parse(liveRes.body).error.code, 'live-session')
-      assert.equal(await exists(live.dir), true)
-    } finally {
-      await live.cleanup()
-    }
   } finally {
     await f.cleanup()
   }

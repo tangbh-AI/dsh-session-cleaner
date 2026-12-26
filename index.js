@@ -8,7 +8,7 @@ import { createSessionCleaner, SessionCleanupError } from './cleanup.js'
 export const DELETE_ROUTE = '/api/dsh-session-cleaner/delete'
 const MAX_BODY_BYTES = 4096
 
-export const inject = ['webServer', 'sessionPersistence', 'sessions', 'workspaceRegistry']
+export const inject = ['webServer', 'sessionPersistence', 'sessions', 'agents', 'workspaceRegistry']
 
 function sendJson(res, status, payload, extraHeaders = {}) {
   if (res.writableEnded) return
@@ -95,9 +95,12 @@ function errorPayload(error) {
 export function apply(ctx) {
   const cleaner = createSessionCleaner({
     sessions: ctx.sessions,
+    agents: ctx.agents,
     persistence: ctx.sessionPersistence,
     registry: ctx.workspaceRegistry,
+    agentRegistry: ctx.registry,
     getStorageDomain: () => ctx.get('storageDomain'),
+    getAutoResume: () => ctx.get('sessionAutoResume'),
     emit: (event, id) => { ctx.emit(event, id) },
     logger: ctx.logger,
   })

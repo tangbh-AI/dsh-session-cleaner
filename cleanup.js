@@ -1,14 +1,19 @@
 /**
- * Host-side deletion of one cold Session and its owned local records.
+ * Host-side deletion of one Session and its owned local records.
  *
  * DSH deliberately exposes no Session deletion API. This module keeps the
  * destructive filesystem step narrow: it only removes the directory that the
  * configured Session persistence backend itself reports for a known stored
  * Session. It never constructs a path from a client-supplied Session id.
+ *
+ * A Session that is open or running in this Host is first stopped through the
+ * owning Agent loop's own Cordis lifecycle effect. That cancels and drains the
+ * Agent before the log is removed, so no live writer can race the deletion.
  */
 
 import { lstat, realpath, rm } from 'node:fs/promises'
 import path from 'node:path'
+import { findAgentLifecycleDisposers } from './agent-teardown.js'
 
 const SESSION_LOG_NAME = /^session(?:\.v\d+)?\.jsonl(?:\.zstd)?$/i
 const MAX_SESSION_ID_LENGTH = 512
@@ -129,9 +134,12 @@ async function verifyLogLocation(location, fs) {
  *
  * @param {object} deps
  * @param {{ get(id: string): unknown }} deps.sessions DSH live Session store
+ * @param {{ get(id: string): unknown } | undefined} [deps.agents] DSH live Agent registry
  * @param {{ stat(id: string): Promise<{ location?: unknown } | undefined> }} deps.persistence persistence facade
  * @param {object} deps.registry workspace registry facade
+ * @param {object} [deps.agentRegistry] Cordis registry service (`ctx.registry`) holding live fiber effects
  * @param {() => { get(name: string): { table(name: string): { delete(key: string): Promise<boolean> } } | undefined } | undefined} [deps.getStorageDomain]
+ * @param {() => { decide(decision: { resume: string[], dismiss: string[], acknowledge: string[] }): unknown } | undefined} [deps.getAutoResume]
  * @param {(event: string, id: string) => void} [deps.emit]
  * @param {{ warn?: (...args: unknown[]) => void }} [deps.logger]
  * @param {typeof import('node:fs/promises')} [deps.fs]
@@ -147,6 +155,63 @@ export function createSessionCleaner(deps) {
     } catch {
       // Logging must never change the deletion result.
     }
+  }
+
+  /** Whether either DSH runtime store still holds this Session. */
+  function isLoaded(id) {
+    return deps.sessions.get(id) !== undefined || deps.agents?.get?.(id) !== undefined
+  }
+
+  /**
+   * Stop a loaded Session through its Agent loop lifecycle effect.
+   *
+   * `ctx.agents.get(id)` intentionally returns the bare Agent, not the
+   * AgentHandle that owns disposal. The Agent loop nevertheless registers the
+   * complete teardown as `agentLoop.lifecycle(<id>)` on the cordis fiber of
+   * the consumer that resumed it. Calling that effect waits for the active
+   * turn to settle, closes the log writer, and removes both live entries.
+   *
+   * @param {string} id validated Session id
+   * @returns {Promise<boolean>} whether a live Session was stopped
+   */
+  async function stopLoadedSession(id) {
+    if (!isLoaded(id)) return false
+
+    let disposers
+    try {
+      disposers = findAgentLifecycleDisposers(deps.agentRegistry, id)
+    } catch (error) {
+      throw new SessionCleanupError(
+        'teardown-unavailable',
+        `DSH could not inspect the running Session lifecycle: ${messageOf(error)}`,
+        409,
+      )
+    }
+    if (disposers.length === 0) {
+      throw new SessionCleanupError(
+        'teardown-unavailable',
+        'DSH did not expose a safe way to stop the loaded Session in this version. No files were deleted; restart DSH, then delete it without opening it.',
+        409,
+      )
+    }
+
+    let lastError
+    for (const dispose of disposers) {
+      try {
+        await dispose()
+      } catch (error) {
+        lastError = error
+        warn(`the Agent loop teardown for ${id} reported an error`, error)
+      }
+      if (!isLoaded(id)) return true
+    }
+
+    if (!isLoaded(id)) return true
+    throw new SessionCleanupError(
+      'teardown-failed',
+      `Could not stop the running Session; no files were deleted.${lastError === undefined ? '' : ` ${messageOf(lastError)}`}`,
+      500,
+    )
   }
 
   async function cleanupSidebar(id, warnings) {
@@ -209,10 +274,30 @@ export function createSessionCleaner(deps) {
       warn(`could not remove the projection cache for ${id}`, error)
     }
 
+    // The auto-resume service deliberately keeps a running marker when an
+    // Agent is disposed so that a graceful shutdown can resume the interrupted
+    // turn. After a permanent deletion that marker must not bring the Session
+    // back (or leave an orphaned recovery card). Clear the durable marker,
+    // then dismiss any same-process recovery item; either step may be absent
+    // when that optional service is not installed.
+    try {
+      const domain = deps.getStorageDomain?.()?.get('session_auto_resume')
+      if (domain !== undefined) {
+        await domain.table('running').delete(id)
+      }
+      const autoResume = deps.getAutoResume?.()
+      if (autoResume !== undefined && typeof autoResume.decide === 'function') {
+        autoResume.decide({ resume: [], dismiss: [id], acknowledge: [] })
+      }
+    } catch (error) {
+      warnings.push({ step: 'resume', message: messageOf(error) })
+      warn(`could not clear the interrupted-run recovery state for ${id}`, error)
+    }
+
   }
 
   /**
-   * Permanently delete one cold Session. A loaded/live Session is refused.
+   * Permanently delete one Session. A loaded/running Session is stopped first.
    * Calling again after a partial cleanup is safe and finishes remaining work.
    * @param {unknown} rawId Session id from a trusted local caller
    * @returns {Promise<Record<string, unknown>>} explicit result for the UI
@@ -224,14 +309,6 @@ export function createSessionCleaner(deps) {
     }
     inFlight.add(id)
     try {
-      if (deps.sessions.get(id) !== undefined) {
-        throw new SessionCleanupError(
-          'live-session',
-          'The Session is loaded in this DSH process. Restart DSH and delete it without opening it.',
-          409,
-        )
-      }
-
       let snapshot
       try {
         snapshot = await deps.persistence.stat(id)
@@ -239,13 +316,28 @@ export function createSessionCleaner(deps) {
         throw new SessionCleanupError('delete-failed', `Could not inspect the stored Session: ${messageOf(error)}`, 500)
       }
 
-      // A resume may have started while stat() yielded.
-      if (deps.sessions.get(id) !== undefined) {
+      // Preflight before stopping a live Agent so an unsupported or unsafe
+      // target leaves the running Session exactly as it was.
+      if (snapshot !== undefined) await verifyLogLocation(snapshot.location, fs)
+
+      // A resume may have started while stat() yielded. The teardown is the
+      // same lifecycle operation DSH uses when unloading its own runtime; it
+      // waits for the current turn and log writer to settle before proceeding.
+      await stopLoadedSession(id)
+      if (isLoaded(id)) {
         throw new SessionCleanupError(
-          'live-session',
-          'The Session is loaded in this DSH process. Restart DSH and delete it without opening it.',
-          409,
+          'teardown-failed',
+          'The Session is still loaded after stopping it. No files were deleted.',
+          500,
         )
+      }
+
+      // Teardown may flush the final log or turn a temporary log into the
+      // stored generation, so refresh the backend-reported location.
+      try {
+        snapshot = await deps.persistence.stat(id)
+      } catch (error) {
+        throw new SessionCleanupError('delete-failed', `Could not inspect the stored Session: ${messageOf(error)}`, 500)
       }
 
       let filesRemoved = false

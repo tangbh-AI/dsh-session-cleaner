@@ -16,7 +16,7 @@ window.__ModuleLoader__.load({
     const EN = {
       'menu.delete': 'Delete session',
       'title': 'Delete session',
-      'desc': 'Permanently delete the local files for “{title}”. This cannot be undone.',
+      'desc': 'Permanently delete the local files for “{title}”. If the session is open or running, it is stopped first. This cannot be undone.',
       'remove.logs': 'Session log directory (all stored format versions)',
       'remove.cache': 'Session projection cache',
       'remove.sidebar': 'Sidebar, archive, and pin records',
@@ -33,9 +33,10 @@ window.__ModuleLoader__.load({
       'success.title': 'Session deleted',
       'success.body': 'The local log, projection cache, and related records for “{title}” were permanently deleted.',
       'success.already': 'The session files were already gone. Remaining local records were cleaned up.',
-      'progress': 'Deleting session logs, cache, and sidebar records…',
+      'progress': 'Stopping the session if needed, then deleting logs, cache, and records…',
       'unnamed': 'Untitled session',
-      'error.live': 'This session is loaded in the current DSH process and cannot be deleted safely. Restart DSH, then delete it without opening it.',
+      'error.teardownUnavailable': 'This session is open, but this DSH version does not expose a safe way to stop it. No files were deleted. Restart DSH and delete the session without opening it.',
+      'error.teardownFailed': 'DSH could not stop the running session. No files were deleted. {message}',
       'error.busy': 'Another deletion is already in progress. Wait a moment and try again.',
       'error.forbidden': 'This connection is not allowed to delete sessions.',
       'error.network': 'Could not reach DSH. Make sure the app is still running and try again.',
@@ -56,13 +57,14 @@ window.__ModuleLoader__.load({
       'warning.archive': 'archive records — {message}',
       'warning.pin': 'pin records — {message}',
       'warning.cache': 'projection cache — {message}',
+      'warning.resume': 'interrupted-run recovery state — {message}',
       'warning.other': '{step} — {message}',
     }
 
     const ZH = {
       'menu.delete': '删除会话',
       'title': '删除会话',
-      'desc': '永久删除会话“{title}”的本地文件。此操作无法撤销。',
+      'desc': '永久删除会话“{title}”的本地文件。如果该会话正打开或运行，会先停止它。此操作无法撤销。',
       'remove.logs': '会话日志目录（包含所有已保存的格式版本）',
       'remove.cache': '会话投影缓存',
       'remove.sidebar': '侧栏、归档和置顶记录',
@@ -79,9 +81,10 @@ window.__ModuleLoader__.load({
       'success.title': '已删除会话',
       'success.body': '“{title}”的本地日志、投影缓存和相关记录已永久删除。',
       'success.already': '该会话的文件已不存在；残留的本地记录已清理。',
-      'progress': '正在删除会话日志、缓存和侧栏记录…',
+      'progress': '正在按需停止会话，并删除日志、缓存和记录…',
       'unnamed': '未命名会话',
-      'error.live': '该会话已在此 DSH 进程中加载，无法安全删除。请重启 DSH，然后不要打开该会话，直接删除它。',
+      'error.teardownUnavailable': '该会话处于打开状态，但当前 DSH 版本没有提供安全的停止方式。没有删除任何文件；请重启 DSH，然后不要打开该会话，直接删除它。',
+      'error.teardownFailed': 'DSH 未能停止正在运行的会话。没有删除任何文件。{message}',
       'error.busy': '另一个删除操作正在进行，请稍后重试。',
       'error.forbidden': '当前连接无权删除会话。',
       'error.network': '无法连接 DSH。请确认应用仍在运行，然后重试。',
@@ -102,6 +105,7 @@ window.__ModuleLoader__.load({
       'warning.archive': '归档记录 — {message}',
       'warning.pin': '置顶记录 — {message}',
       'warning.cache': '投影缓存 — {message}',
+      'warning.resume': '中断运行恢复记录 — {message}',
       'warning.other': '{step} — {message}',
     }
 
@@ -471,14 +475,15 @@ window.__ModuleLoader__.load({
         const step = String(entry?.step ?? 'other')
         const message = String(entry?.message ?? '')
         const key = `warning.${step}`
-        const known = ['workspace', 'archive', 'pin', 'cache', 'other'].includes(step)
+        const known = ['workspace', 'archive', 'pin', 'cache', 'resume', 'other'].includes(step)
         return t(known ? key : 'warning.other', { step, message })
       }).join('; ')
     }
 
     function errorText(t, error) {
       switch (error?.code) {
-        case 'live-session': return t('error.live')
+        case 'teardown-unavailable': return t('error.teardownUnavailable')
+        case 'teardown-failed': return t('error.teardownFailed', { message: error?.message || t('error.unexpected') })
         case 'delete-busy': return t('error.busy')
         case 'forbidden': return t('error.forbidden')
         case 'network': return t('error.network')
@@ -509,7 +514,7 @@ window.__ModuleLoader__.load({
     }
 
     return {
-      inject: ['slots', 'locale'],
+      inject: ['slots', 'locale', 'sessions', 'workspaces', 'uiWorkspace'],
       apply(ctx) {
         const locale = ctx.locale
         const t = locale.bind(NS)
@@ -528,11 +533,54 @@ window.__ModuleLoader__.load({
         const subscribeDialog = (listener) => store.subscribe(listener)
         const getDialogSnapshot = () => store.getSnapshot()
 
+        /**
+         * Work out, before the Host removes the Session, whether its open view
+         * must be left behind and which Workspace should get its replacement.
+         * `mainReference` is private to UiWorkspace; its documented ownership
+         * count and Workspace snapshot are the public way to observe that.
+         */
+        function deletionContext(sessionId) {
+          let wasCurrent = false
+          try {
+            const info = ctx.sessions.retainInfo(sessionId).getSnapshot()
+            wasCurrent = (info?.retainedBy?.mainView ?? 0) > 0
+          } catch (error) {
+            console.warn('[dsh-session-cleaner] could not inspect the current Session view', error)
+          }
+          let workspaceId
+          if (wasCurrent) {
+            try {
+              const items = ctx.workspaces.list.getSnapshot()?.items ?? []
+              workspaceId = items.find(
+                (item) => Array.isArray(item.sessionIds) && item.sessionIds.includes(sessionId),
+              )?.workspaceId
+            } catch (error) {
+              console.warn('[dsh-session-cleaner] could not locate the current Session Workspace', error)
+            }
+          }
+          return { wasCurrent, workspaceId }
+        }
+
         async function beginDelete(request) {
-          store.patch(request.id, { phase: 'deleting', error: null })
+          // Work this out immediately before deletion: navigation while the
+          // dialog is open must not leave a stale answer behind.
+          const contextAtDelete = deletionContext(request.sessionId)
+          store.patch(request.id, { phase: 'deleting', error: null, ...contextAtDelete })
           try {
             const result = await requestDelete(request.sessionId)
             store.patch(request.id, { phase: 'success', result, error: null })
+            if (contextAtDelete.wasCurrent) {
+              try {
+                // UiWorkspace does not clear its private main reference when a
+                // Session disappears. Leaving the deleted view through its
+                // public navigation API opens a fresh blank (or the most
+                // recent) Session and releases the stale reference. Passing
+                // the recorded Workspace keeps the replacement in place.
+                ctx.uiWorkspace.startSession(contextAtDelete.workspaceId)
+              } catch (error) {
+                console.warn('[dsh-session-cleaner] could not leave the deleted Session view', error)
+              }
+            }
           } catch (error) {
             store.patch(request.id, { phase: 'error', error })
           }
