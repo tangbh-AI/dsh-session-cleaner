@@ -1,8 +1,8 @@
 {
   "name": "@local/dsh-session-cleaner",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "private": true,
-  "description": "Permanently delete a DSH Session, including one that is open or running, with its log directory, projection cache, recovery state, and sidebar records.",
+  "description": "Permanently delete a DSH Session, including one that is open or running, with its stored history, descendant Sessions, projection cache, recovery state, and sidebar records.",
   "type": "module",
   "exports": {
     ".": "./index.js",
@@ -22,7 +22,7 @@
     "README.md"
   ],
   "engines": {
-    "dsh": "^0.3.0-rc.5",
+    "dsh": "^0.4.0-rc.1",
     "node": ">=20"
   },
   "dsh": {

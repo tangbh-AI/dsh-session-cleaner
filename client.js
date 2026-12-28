@@ -18,10 +18,11 @@ window.__ModuleLoader__.load({
       'title': 'Delete session',
       'desc': 'Permanently delete the local files for “{title}”. If the session is open or running, it is stopped first. This cannot be undone.',
       'remove.logs': 'Session log directory (all stored format versions)',
+      'remove.descendants': 'Sub-sessions and side conversations created under this session',
       'remove.cache': 'Session projection cache',
       'remove.sidebar': 'Sidebar, archive, and pin records',
       'keep.title': 'Not deleted',
-      'keep.body': 'Project folders, other sessions, forks and sub-sessions, worktrees, and attachments. Shared attachments may still be used by other sessions.',
+      'keep.body': 'Project folders, independent or forked sessions, worktrees, and attachments. Shared attachments may still be used by other sessions.',
       'keep.search': 'Full-text search: if you enabled a separate search index, it is derived data and drops this session on its next search.',
       'sessionId': 'Session ID: {id}',
       'cancel': 'Cancel',
@@ -32,6 +33,7 @@ window.__ModuleLoader__.load({
       'close': 'Close',
       'success.title': 'Session deleted',
       'success.body': 'The local log, projection cache, and related records for “{title}” were permanently deleted.',
+      'success.cascade': '“{title}” and {count} related Session records were permanently deleted together with their local logs, projection caches, and related records.',
       'success.already': 'The session files were already gone. Remaining local records were cleaned up.',
       'progress': 'Stopping the session if needed, then deleting logs, cache, and records…',
       'unnamed': 'Untitled session',
@@ -40,9 +42,12 @@ window.__ModuleLoader__.load({
       'error.busy': 'Another deletion is already in progress. Wait a moment and try again.',
       'error.forbidden': 'This connection is not allowed to delete sessions.',
       'error.network': 'Could not reach DSH. Make sure the app is still running and try again.',
-      'error.unsupported': 'This session storage backend is not supported. Only the built-in JSONL session log store can be deleted.',
-      'error.invalidPath': 'The session log path failed its safety check. No files were deleted.',
-      'error.deleteFailed': 'Could not delete the session files. {message} If they are still in use, restart DSH and try again.',
+      'error.unsupported': 'The current DSH Session storage backend does not support permanent deletion.',
+      'error.origin': 'A sub-session is deleted together with the Session that created it. Delete the parent session instead.',
+      'error.timeout': 'DSH could not finish releasing the Session in time. Wait for running work to stop, then try again.',
+      'error.inUse': 'DSH could not get exclusive write access to the Session. Another DSH process or writer may be using it; try again once it is free.',
+      'error.runtime': 'This DSH version does not expose the Session deletion API required by this plugin. Update the plugin or DSH.',
+      'error.deleteFailed': 'Could not delete the session. {message}',
       'error.cleanup': 'The session files were deleted, but some local records could not be cleaned up. Retry to finish: {detail}',
       'error.cleanupAbsent': 'The session files were already absent, but some local records could not be cleaned up. Retry to finish: {detail}',
       'error.generic': 'Deletion failed: {message}',
@@ -66,10 +71,11 @@ window.__ModuleLoader__.load({
       'title': '删除会话',
       'desc': '永久删除会话“{title}”的本地文件。如果该会话正打开或运行，会先停止它。此操作无法撤销。',
       'remove.logs': '会话日志目录（包含所有已保存的格式版本）',
+      'remove.descendants': '此会话下创建的子会话和旁支对话',
       'remove.cache': '会话投影缓存',
       'remove.sidebar': '侧栏、归档和置顶记录',
       'keep.title': '不会删除',
-      'keep.body': '项目文件夹、其他会话、分支会话和子会话、工作树以及附件。共享附件可能仍被其他会话使用。',
+      'keep.body': '项目文件夹、独立的或分叉的会话、工作树以及附件。共享附件可能仍被其他会话使用。',
       'keep.search': '全文搜索：若另行启用了搜索索引，该索引是派生数据，会在下次搜索时移除这个会话。',
       'sessionId': '会话 ID：{id}',
       'cancel': '取消',
@@ -80,6 +86,7 @@ window.__ModuleLoader__.load({
       'close': '关闭',
       'success.title': '已删除会话',
       'success.body': '“{title}”的本地日志、投影缓存和相关记录已永久删除。',
+      'success.cascade': '“{title}”及另外 {count} 个相关会话的本地日志、投影缓存和相关记录已一并永久删除。',
       'success.already': '该会话的文件已不存在；残留的本地记录已清理。',
       'progress': '正在按需停止会话，并删除日志、缓存和记录…',
       'unnamed': '未命名会话',
@@ -88,9 +95,12 @@ window.__ModuleLoader__.load({
       'error.busy': '另一个删除操作正在进行，请稍后重试。',
       'error.forbidden': '当前连接无权删除会话。',
       'error.network': '无法连接 DSH。请确认应用仍在运行，然后重试。',
-      'error.unsupported': '不支持当前的会话存储后端。只能删除内置的 JSONL 会话日志。',
-      'error.invalidPath': '会话日志路径未通过安全检查，没有删除任何文件。',
-      'error.deleteFailed': '无法删除会话文件：{message} 如果文件仍被占用，请重启 DSH 后重试。',
+      'error.unsupported': '当前 DSH 会话存储后端不支持永久删除。',
+      'error.origin': '子会话只能随创建它的父会话一起删除，请改为删除父会话。',
+      'error.timeout': 'DSH 未能在限定时间内停止并释放该会话。请等待正在运行的工作结束后重试。',
+      'error.inUse': 'DSH 无法取得该会话的独占写入权。可能有其他 DSH 进程或写入器正在使用它，请稍后再试。',
+      'error.runtime': '当前 DSH 版本没有提供本插件所需的会话删除 API。请更新插件或 DSH。',
+      'error.deleteFailed': '无法删除会话：{message}',
       'error.cleanup': '会话文件已删除，但部分本地记录未能清理。请点击“重试”继续：{detail}',
       'error.cleanupAbsent': '会话文件已不存在，但部分本地记录未能清理。请点击“重试”继续：{detail}',
       'error.generic': '删除失败：{message}',
@@ -488,7 +498,10 @@ window.__ModuleLoader__.load({
         case 'forbidden': return t('error.forbidden')
         case 'network': return t('error.network')
         case 'unsupported-storage': return t('error.unsupported')
-        case 'invalid-path': return t('error.invalidPath')
+        case 'delete-origin': return t('error.origin')
+        case 'delete-timeout': return t('error.timeout')
+        case 'session-in-use': return t('error.inUse')
+        case 'unsupported-runtime': return t('error.runtime')
         case 'delete-failed': return t('error.deleteFailed', { message: error?.message || t('error.unexpected') })
         case 'cleanup-incomplete':
           return t(error?.partial?.filesRemoved === false ? 'error.cleanupAbsent' : 'error.cleanup', {
@@ -707,15 +720,21 @@ window.__ModuleLoader__.load({
           }
 
           const heading = phase === 'success' ? t('success.title') : t('title')
+          const relatedCount = Math.max(0, (Array.isArray(request.result?.deletedSessionIds) ? request.result.deletedSessionIds.length : 1) - 1)
+          const successMessage = request.result?.alreadyAbsent
+            ? t('success.already')
+            : (relatedCount > 0
+                ? t('success.cascade', { title: displayTitle, count: relatedCount })
+                : t('success.body', { title: displayTitle }))
           const successAnnouncement = phase === 'success'
-            ? (request.result?.alreadyAbsent ? t('success.already') : t('success.body', { title: displayTitle }))
+            ? successMessage
             : ''
           const children = []
 
           if (phase === 'success') {
             children.push(
               h('p', { key: 'success', id: descId, className: 'dsh-sc-desc' },
-                request.result?.alreadyAbsent ? t('success.already') : t('success.body', { title: displayTitle })),
+                successMessage),
             )
           } else {
             children.push(
@@ -728,7 +747,7 @@ window.__ModuleLoader__.load({
             )
             children.push(
               h('ul', { key: 'list', className: 'dsh-sc-list' },
-                [t('remove.logs'), t('remove.cache'), t('remove.sidebar')].map((text) => h(
+                [t('remove.logs'), t('remove.descendants'), t('remove.cache'), t('remove.sidebar')].map((text) => h(
                   'li',
                   { key: text },
                   h('span', { className: 'dsh-sc-dot', 'aria-hidden': true }),
